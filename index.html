@@ -844,7 +844,7 @@ async function loadModel(variant){
   if(landmarker){landmarker.close();landmarker=null}
   const make=delegate=>PoseLandmarker.createFromOptions(fileset,{
     baseOptions:{modelAssetPath:`https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${variant}/float16/1/pose_landmarker_${variant}.task`,delegate},
-    runningMode:"VIDEO",numPoses:2,minPoseDetectionConfidence:0.5,minPosePresenceConfidence:0.5,minTrackingConfidence:0.5});
+    runningMode:"VIDEO",numPoses:2,minPoseDetectionConfidence:0.35,minPosePresenceConfidence:0.35,minTrackingConfidence:0.5});
   try{landmarker=await make("GPU")}
   catch(e){console.warn('GPU delegate failed, falling back to CPU',e);landmarker=await make("CPU")}
   state.model=variant;
@@ -915,9 +915,13 @@ async function runAnalysis(){
     let img=null;
     try{sctx.drawImage(video,0,0,sampCan.width,sampCan.height);img=sctx.getImageData(0,0,sampCan.width,sampCan.height).data}catch(e){}
     const poses=(res.landmarks||[]).map((p,pi)=>{
-      const p2=p.map(l=>[l.x*overlay.width,l.y*overlay.height,l.visibility??1]);
+      // MediaPipe quirk: some devices/builds return ~0 visibility for every joint.
+      // If the whole pose reads "invisible", the scores are unreliable — trust the geometry instead.
+      const vmax=Math.max(...p.map(l=>l.visibility??0));
+      const vFix=v=>vmax>0.5?(v??1):1;
+      const p2=p.map(l=>[l.x*overlay.width,l.y*overlay.height,vFix(l.visibility)]);
       const wl=res.worldLandmarks?.[pi];
-      const w=wl?wl.map((l,li)=>[l.x,l.y,l.z,p[li].visibility??1]):null;
+      const w=wl?wl.map((l,li)=>[l.x,l.y,l.z,vFix(p[li].visibility)]):null;
       let col=null;
       if(img){ // sample 9 torso pixels (shoulders->hips quad) for identity re-ID
         const sx=(p[11].x+p[12].x)/2,sy=(p[11].y+p[12].y)/2,hx=(p[23].x+p[24].x)/2,hy=(p[23].y+p[24].y)/2;
@@ -947,10 +951,11 @@ async function runAnalysis(){
   rescore();
   video.currentTime=0;
 }
+const durOf=()=>video.duration||state.testDur||0;
 function rescore(){ // fast: reruns the pure core on cached frames (used by sensitivity slider)
   if(!state.frames.length)return;
   const sens=parseInt(el('sensSlider').value)/100;
-  state.core=runCore(state.frames,{scanFps:state.scanFps,duration:video.duration,sens,model:state.mlModel,mode:el('sportSel').value,swaps:state.swaps});
+  state.core=runCore(state.frames,{scanFps:state.scanFps,duration:durOf(),sens,model:state.mlModel,mode:el('sportSel').value,swaps:state.swaps});
   renderAll();
 }
 el('sportSel').onchange=()=>rescore();
@@ -1080,7 +1085,7 @@ function renderRounds(){
   el('roundsTable').innerHTML=html;
 }
 function windowed(fn,winS=30){
-  const dur=video.duration,labels=[],data=[];
+  const dur=durOf(),labels=[],data=[];
   for(let s=0;s<dur;s+=winS){labels.push(fmt(s));data.push(fn(s,Math.min(s+winS,dur)))}
   return{labels,data};
 }
@@ -1331,6 +1336,50 @@ function renderProgress(){
   if(!sessions.length)list.innerHTML='<span style="color:var(--muted);font-size:12px">No saved sessions yet. Analyze a video, then hit Save. Come back next week and watch the lines move.</span>';
 }
 renderProgress();
+
+/* ================= DIAGNOSTICS: error toasts + ?selftest=1 ================= */
+function toast(msg,color='#dc2626'){
+  const d=document.createElement('div');
+  d.style.cssText=`position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:999;max-width:92vw;
+    background:${color};color:#fff;font-weight:700;font-size:13px;padding:10px 16px;border-radius:10px;
+    box-shadow:0 8px 30px rgba(0,0,0,.5)`;
+  d.textContent=msg;document.body.appendChild(d);
+  setTimeout(()=>d.remove(),9000);
+}
+window.addEventListener('error',e=>toast('⚠ App error: '+e.message+' — screenshot this and report it'));
+window.addEventListener('unhandledrejection',e=>toast('⚠ App error: '+(e.reason?.message||e.reason)));
+function stMkPose(cx,facing,ext){
+  const p=Array.from({length:33},()=>[cx,300,1]);
+  p[0]=[cx+facing*10,200,1];p[11]=[cx-40,260,1];p[12]=[cx+40,260,1];
+  p[23]=[cx-30,400,1];p[24]=[cx+30,400,1];p[25]=[cx-30,550,1];p[26]=[cx+30,550,1];
+  p[27]=[cx-30,700,1];p[28]=[cx+30,700,1];
+  p[13]=[cx-30,300,1];p[15]=[cx+facing*20-10,230,1];
+  const sh=facing>0?p[12]:p[11];
+  if(ext>0){const wx=sh[0]+facing*(40+180*ext),wy=sh[1]-30;p[16]=[wx,wy,1];p[14]=[(sh[0]+wx)/2,(sh[1]+wy)/2,1]}
+  else{p[16]=[cx+facing*20+10,230,1];p[14]=[cx+facing*30,300,1]}
+  return p;
+}
+function selfTest(){
+  try{
+    state.testDur=20;state.scanFps=30;
+    const F=[];
+    for(let f=0;f<600;f++){
+      const t=f/30;let ext=0;
+      for(const tp of [3,6,9,12,15])if(t>=tp&&t<tp+0.3){ext=Math.sin(Math.PI*(t-tp)/0.3);break}
+      F.push({t,poses:[
+        {p2:stMkPose(350,1,ext),w:null,col:[0.8,0.15,0.15]},
+        {p2:stMkPose(930,-1,0),w:null,col:[0.15,0.15,0.8]}]});
+    }
+    state.frames=F;
+    overlay.width=1280;overlay.height=720;
+    el('dropHint').style.display='none';
+    el('videoWrap').style.minHeight='300px';
+    rescore();
+    const n=state.core?state.core.events.filter(e=>e.kind==='strike').length:0;
+    toast(`SELF-TEST: engine ran — ${n}/5 strikes detected. Skeletons must be visible in the video box. If yes, the app works and footage quality is the limiter.`, n===5?'#16a34a':'#d97706');
+  }catch(err){toast('SELF-TEST FAILED: '+err.message)}
+}
+if(new URLSearchParams(location.search).has('selftest'))setTimeout(selfTest,600);
 
 /* ================= KEYBOARD ================= */
 document.addEventListener('keydown',e=>{
