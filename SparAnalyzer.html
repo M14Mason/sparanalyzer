@@ -238,8 +238,11 @@ kbd{background:var(--solid2);border:1px solid var(--border2);border-bottom-width
       </div>
       <button id="stepBack" disabled>⏮</button>
       <button id="stepFwd" disabled>⏭</button>
+      <button id="swapBtn" disabled title="Fighters mixed up? Pause where it happens and tap to swap A/B from here on">🔄 Swap here</button>
+      <button id="clearSwapsBtn" style="display:none">Swaps: 0 ✕</button>
       <select id="modelSel"><option value="heavy">Heavy (max accuracy)</option><option value="full">Full (balanced)</option><option value="lite">Lite (fast)</option></select>
       <select id="fpsSel"><option value="15">15 fps scan</option><option value="30" selected>30 fps scan</option></select>
+      <select id="sportSel" title="Boxing disables kick detection entirely"><option value="boxing" selected>Boxing (no kicks)</option><option value="kickboxing">Kickboxing</option></select>
       <button id="analyzeBtn" class="primary" disabled>⚡ Analyze</button>
     </div>
     <div class="toggleRow">
@@ -327,38 +330,36 @@ kbd{background:var(--solid2);border:1px solid var(--border2);border-bottom-width
 
 <footer>
   Shortcuts: <kbd>Space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> frame step · <kbd>[</kbd><kbd>]</kbd> jump between strikes.
-  Speeds estimated from shoulder width (±15%). Tracking degrades in the clinch, motion blur, or when fighters cross — low-confidence frames are excluded and the Quality panel grades each video honestly. Everything runs locally; footage never leaves this device.
+  Speeds estimated from shoulder width (±15%). Tracking degrades in the clinch, motion blur, or when fighters cross — low-confidence frames are excluded and the Quality panel grades each video honestly. Physics runs on 3D world coordinates, so angled cameras work — but a fixed side-view camera is still the gold standard. Everything runs locally; footage never leaves this device.
 </footer>
 
 <script type="module">
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 
 /* ============================================================
-   CORE-BEGIN  — pure analysis engine, no DOM. Testable in node.
-   Input: frames [{t, poses:[ [ [x,y,vis]*33 ] ]}] with px coords
+   CORE-BEGIN  — pure analysis engine v3, no DOM. Testable in node.
+   frames: [{t, poses:[{p2:[[x,y,vis]*33 px], w:[[x,y,z,vis]*33 meters]|null, col:[r,g,b]|null}]}]
+   v3: 3D world-coordinate physics (camera-angle robust), color re-ID,
+       boxing mode, teleport filter, manual identity swaps.
    ============================================================ */
 const LM={NOSE:0,LSH:11,RSH:12,LEL:13,REL:14,LWR:15,RWR:16,LHIP:23,RHIP:24,LKNE:25,RKNE:26,LANK:27,RANK:28};
-const DEFCFG={visFloor:0.5,shoulderMeters:0.40,punchFloor:2.6,punchCeil:4.6,kickMin:4.0,refractoryMs:280,extMin:0.60,
-  guardDropMs:600,emaAlpha:0.45,maxGapS:0.2,comboGapS:1.2,restGapS:25,minRoundS:40};
+const DEFCFG={visFloor:0.5,punchFloor:2.3,punchCeil:4.4,kickMin:3.6,refractoryMs:280,extMin:0.62,radialMin:0.26,
+  guardDropMs:600,maxGapS:0.2,comboGapS:1.2,restGapS:25,minRoundS:40,maxHumanSpeed:15};
 const median=a=>{if(!a.length)return null;const s=[...a].sort((x,y)=>x-y);return s[Math.floor(s.length/2)]};
 const perc=(a,p)=>{if(!a.length)return null;const s=[...a].sort((x,y)=>x-y);return s[Math.min(s.length-1,Math.floor(p/100*s.length))]};
 const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
-const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+const dist2=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+const dist3=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
+const colDist=(a,b)=>{ // chromaticity + brightness distance, lighting-tolerant
+  if(!a||!b)return null;
+  const sa=a[0]+a[1]+a[2]+1e-6,sb=b[0]+b[1]+b[2]+1e-6;
+  return Math.abs(a[0]/sa-b[0]/sb)+Math.abs(a[1]/sa-b[1]/sb)+0.25*Math.abs(sa-sb)/3;
+};
 
-/* ---- ML: multinomial logistic regression (softmax), trained on user corrections ---- */
+/* ---- ML: multinomial logistic regression (softmax) on user corrections ---- */
 const STRIKE_CLASSES=['None','Straight','Hook','Uppercut','Kick'];
-function mkFeat(v,maxExt,ang,dx,dy,reach,hRel,isAnkle,sw){
-  const s=sw||80;
-  return [
-    Math.min(v/10,1.5),               // peak speed (m/s, capped)
-    maxExt||0,                        // arm straightness at impact
-    (ang??90)/180,                    // elbow angle
-    clamp(dx/s,-3,3)/3,               // horizontal travel (shoulder-widths)
-    clamp(-dy/s,-3,3)/3,              // upward travel
-    clamp(reach/s,0,4)/4,             // reach toward opponent
-    clamp(hRel,-2,3)/3,               // strike height vs shoulder line
-    isAnkle                           // hand=0 / foot=1
-  ];
+function mkFeat(v,ext,ang,horiz,up,rad,hRel,isAnkle){
+  return [Math.min(v/10,1.5),ext||0,(ang??90)/180,clamp(horiz,0,1.5)/1.5,clamp(up,-1,1),clamp(rad,0,1)/1,clamp(hRel,-2,3)/3,isAnkle];
 }
 function softmaxProbs(W,f){
   const z=W.map(row=>row[row.length-1]+f.reduce((s,x,i)=>s+x*row[i],0));
@@ -369,14 +370,12 @@ function trainSoftmax(samples,{epochs=300,lr=0.3,l2=1e-3}={}){
   if(!samples||!samples.length)return null;
   const D=samples[0].f.length,C=STRIKE_CLASSES.length;
   const W=Array.from({length:C},()=>new Array(D+1).fill(0));
-  for(let ep=0;ep<epochs;ep++){
-    for(const s of samples){
-      const p=softmaxProbs(W,s.f);
-      for(let c=0;c<C;c++){
-        const g=(c===s.label?1:0)-p[c];   // gradient of cross-entropy loss
-        for(let d=0;d<D;d++)W[c][d]+=lr*(g*s.f[d]-l2*W[c][d]);
-        W[c][D]+=lr*g;
-      }
+  for(let ep=0;ep<epochs;ep++)for(const s of samples){
+    const p=softmaxProbs(W,s.f);
+    for(let c=0;c<C;c++){
+      const g=(c===s.label?1:0)-p[c];
+      for(let d=0;d<D;d++)W[c][d]+=lr*(g*s.f[d]-l2*W[c][d]);
+      W[c][D]+=lr*g;
     }
   }
   let correct=0;
@@ -387,80 +386,109 @@ function trainSoftmax(samples,{epochs=300,lr=0.3,l2=1e-3}={}){
 function runCore(frames,opts){
   const cfg={...DEFCFG,...(opts.cfg||{})};
   const sens=opts.sens??1, fps=opts.scanFps, duration=opts.duration;
+  const mode=opts.mode||'boxing';
   const N=frames.length;
-  const J=(T,i,idx)=>{const f=T.lm[i];if(!f)return null;const j=f[idx];return j&&j[2]>=cfg.visFloor?j:null};
 
-  /* ---------- 1. track assignment (identity-stable) ---------- */
-  const centroidX=p=>{
-    const pts=[LM.LSH,LM.RSH,LM.LHIP,LM.RHIP].map(i=>p[i]).filter(j=>j&&j[2]>cfg.visFloor);
-    return pts.length?pts.reduce((s,j)=>s+j[0],0)/pts.length:null;
-  };
-  const mk=()=>({t:new Array(N).fill(null),lm:new Array(N).fill(null),cx:new Array(N).fill(null)});
-  const A=mk(),B=mk();
-  let lastA=null,lastB=null;
-  for(const f of frames){ // seed: leftmost of first 2-person frame = A
-    if(f.poses.length===2){
-      const cs=f.poses.map(centroidX);
-      if(cs[0]!=null&&cs[1]!=null){lastA=Math.min(cs[0],cs[1]);lastB=Math.max(cs[0],cs[1]);break}
+  /* ---------- 0. normalize poses: guarantee world coords (pseudo-3D fallback from 2D) ---------- */
+  for(const f of frames)for(const po of f.poses){
+    if(!po.w){
+      const ls=po.p2[LM.LSH],rs=po.p2[LM.RSH];
+      const swp=(ls[2]>=cfg.visFloor&&rs[2]>=cfg.visFloor)?Math.max(20,dist2(ls,rs)):200;
+      const s=0.40/swp;
+      po.w=po.p2.map(j=>[j[0]*s,j[1]*s,0,j[2]]);
     }
   }
+
+  /* ---------- 1. identity-stable assignment: predicted position + clothing color ---------- */
+  const centroidX=p2=>{
+    const pts=[LM.LSH,LM.RSH,LM.LHIP,LM.RHIP].map(i=>p2[i]).filter(j=>j&&j[2]>cfg.visFloor);
+    return pts.length?pts.reduce((s,j)=>s+j[0],0)/pts.length:null;
+  };
+  const mk=()=>({t:new Array(N).fill(null),lm:new Array(N).fill(null),w:new Array(N).fill(null),cx:new Array(N).fill(null),
+    lastX:null,velX:0,lastT:null,colE:null,swE:null});
+  const A=mk(),B=mk();
+  for(const f of frames){ // seed: leftmost of first 2-person frame = A
+    if(f.poses.length===2){
+      const cs=f.poses.map(p=>centroidX(p.p2));
+      if(cs[0]!=null&&cs[1]!=null){
+        const li=cs[0]<=cs[1]?0:1;
+        A.lastX=cs[li];B.lastX=cs[1-li];
+        A.colE=f.poses[li].col?[...f.poses[li].col]:null;B.colE=f.poses[1-li].col?[...f.poses[1-li].col]:null;
+        break;
+      }
+    }
+  }
+  const cost=(T,cand,t)=>{
+    const pred=(T.lastX!=null)?T.lastX+T.velX*clamp(t-(T.lastT??t),0,0.5):null;
+    const cPos=pred!=null?Math.abs(cand.cx-pred)/(T.swE||120):0;
+    const cd=colDist(T.colE,cand.col);
+    return cPos+(cd!=null?6*cd:0);
+  };
+  const adopt=(T,cand,i,t)=>{
+    T.lm[i]=cand.p2;T.w[i]=cand.w;T.cx[i]=cand.cx;T.t[i]=t;
+    if(T.lastX!=null&&T.lastT!=null&&t>T.lastT)T.velX=0.7*T.velX+0.3*(cand.cx-T.lastX)/(t-T.lastT);
+    T.lastX=cand.cx;T.lastT=t;
+    if(cand.col)T.colE=T.colE?T.colE.map((c,k)=>0.9*c+0.1*cand.col[k]):[...cand.col];
+    const ls=cand.p2[LM.LSH],rs=cand.p2[LM.RSH];
+    if(ls[2]>=cfg.visFloor&&rs[2]>=cfg.visFloor){const sw=dist2(ls,rs);T.swE=T.swE?0.9*T.swE+0.1*sw:sw}
+  };
   frames.forEach((f,i)=>{
-    const cands=f.poses.map(p=>({p,cx:centroidX(p)})).filter(c=>c.cx!=null);
+    const cands=f.poses.map(po=>({p2:po.p2,w:po.w,col:po.col,cx:centroidX(po.p2)})).filter(c=>c.cx!=null);
     if(!cands.length)return;
+    const t=f.t;
     if(cands.length===1){
-      const c=cands[0];
-      const dA=lastA!=null?Math.abs(c.cx-lastA):0, dB=lastB!=null?Math.abs(c.cx-lastB):Infinity;
-      if(dA<=dB){A.lm[i]=c.p;A.cx[i]=c.cx;A.t[i]=f.t;lastA=c.cx}
-      else{B.lm[i]=c.p;B.cx[i]=c.cx;B.t[i]=f.t;lastB=c.cx}
+      const cA=cost(A,cands[0],t),cB=cost(B,cands[0],t);
+      adopt(cA<=cB?A:B,cands[0],i,t);
     }else{
       const [c1,c2]=cands;
-      const d1=(lastA!=null?Math.abs(c1.cx-lastA):0)+(lastB!=null?Math.abs(c2.cx-lastB):0);
-      const d2=(lastA!=null?Math.abs(c2.cx-lastA):0)+(lastB!=null?Math.abs(c1.cx-lastB):0);
+      const d1=cost(A,c1,t)+cost(B,c2,t), d2=cost(A,c2,t)+cost(B,c1,t);
       const [pa,pb]=d1<=d2?[c1,c2]:[c2,c1];
-      A.lm[i]=pa.p;A.cx[i]=pa.cx;A.t[i]=f.t;lastA=pa.cx;
-      B.lm[i]=pb.p;B.cx[i]=pb.cx;B.t[i]=f.t;lastB=pb.cx;
+      adopt(A,pa,i,t);adopt(B,pb,i,t);
     }
   });
+  /* manual identity swaps: toggle A/B from each swap timestamp onward */
+  for(const ts of (opts.swaps||[]).slice().sort((a,b)=>a-b)){
+    const is=clamp(Math.round(ts*fps),0,N);
+    for(let i=is;i<N;i++)for(const k of ['t','lm','w','cx']){const tmp=A[k][i];A[k][i]=B[k][i];B[k][i]=tmp}
+  }
+  const J2=(T,i,idx)=>{const f=T.lm[i];if(!f)return null;const j=f[idx];return j&&j[2]>=cfg.visFloor?j:null};
+  const J3=(T,i,idx)=>{const f=T.w[i];if(!f)return null;const j=f[idx];return j&&j[3]>=cfg.visFloor?j:null};
 
-  /* ---------- 2. gap interpolation (bridge dropouts ≤ maxGapS) ---------- */
+  /* ---------- 2. gap interpolation (2D + 3D, bridges dropouts <= maxGapS) ---------- */
   const maxGapF=Math.max(1,Math.round(cfg.maxGapS*fps));
   for(const T of [A,B]){
     let i=0;
     while(i<N){
       if(T.lm[i]){i++;continue}
-      const gapStart=i; while(i<N&&!T.lm[i])i++;
-      const gapLen=i-gapStart, prev=gapStart-1, next=i;
-      if(prev>=0&&next<N&&gapLen<=maxGapF&&T.lm[prev]&&T.lm[next]){
-        for(let g=0;g<gapLen;g++){
-          const f=(g+1)/(gapLen+1);
-          T.lm[gapStart+g]=T.lm[prev].map((j,k)=>{
-            const n=T.lm[next][k];
-            return [j[0]+(n[0]-j[0])*f, j[1]+(n[1]-j[1])*f, Math.min(j[2],n[2])];
-          });
-          T.t[gapStart+g]=frames[gapStart+g].t;
-          T.cx[gapStart+g]=centroidX(T.lm[gapStart+g]);
+      const g0=i;while(i<N&&!T.lm[i])i++;
+      const len=i-g0,prev=g0-1,next=i;
+      if(prev>=0&&next<N&&len<=maxGapF&&T.lm[prev]&&T.lm[next]){
+        for(let g=0;g<len;g++){
+          const fdx=(g+1)/(len+1);
+          T.lm[g0+g]=T.lm[prev].map((j,k)=>{const n=T.lm[next][k];return [j[0]+(n[0]-j[0])*fdx,j[1]+(n[1]-j[1])*fdx,Math.min(j[2],n[2])]});
+          T.w[g0+g]=T.w[prev].map((j,k)=>{const n=T.w[next][k];return [j[0]+(n[0]-j[0])*fdx,j[1]+(n[1]-j[1])*fdx,j[2]+(n[2]-j[2])*fdx,Math.min(j[3],n[3])]});
+          T.t[g0+g]=frames[g0+g].t;T.cx[g0+g]=centroidX(T.lm[g0+g]);
         }
       }
     }
   }
 
-  /* ---------- 3. median-3 prefilter + EMA smoothing ---------- */
+  /* ---------- 3. smoothing: median-3 spike kill (2D+3D) then One-Euro on 2D ---------- */
   for(const T of [A,B]){
-    const raw=T.lm.map(f=>f?f.map(j=>[...j]):null);
-    for(let i=1;i<N-1;i++){ // median of 3 kills single-frame jitter spikes
-      if(!raw[i-1]||!raw[i]||!raw[i+1])continue;
-      T.lm[i]=raw[i].map((j,k)=>{
-        if(j[2]<cfg.visFloor)return j;
-        const xs=[raw[i-1][k][0],j[0],raw[i+1][k][0]].sort((a,b)=>a-b);
-        const ys=[raw[i-1][k][1],j[1],raw[i+1][k][1]].sort((a,b)=>a-b);
-        return [xs[1],ys[1],j[2]];
-      });
+    for(const [arr,dims] of [[T.lm,2],[T.w,3]]){
+      const raw=arr.map(f=>f?f.map(j=>[...j]):null);
+      for(let i=1;i<N-1;i++){
+        if(!raw[i-1]||!raw[i]||!raw[i+1])continue;
+        arr[i]=raw[i].map((j,k)=>{
+          const out=[...j];
+          for(let d=0;d<dims;d++){const v=[raw[i-1][k][d],j[d],raw[i+1][k][d]].sort((a,b)=>a-b);out[d]=v[1]}
+          return out;
+        });
+      }
     }
-    // One-Euro filter: smoothing strength adapts to velocity — heavy at rest (kills jitter),
-    // near-zero lag during fast strikes. Plain EMA damps punch peaks; this preserves them.
     const swq=[];
-    for(let i=0;i<N;i+=3){const f=T.lm[i];if(f&&f[LM.LSH][2]>=cfg.visFloor&&f[LM.RSH][2]>=cfg.visFloor)swq.push(dist(f[LM.LSH],f[LM.RSH]))}
-    const swEst=median(swq)||80;
+    for(let i=0;i<N;i+=3){const f=T.lm[i];if(f&&f[LM.LSH][2]>=cfg.visFloor&&f[LM.RSH][2]>=cfg.visFloor)swq.push(dist2(f[LM.LSH],f[LM.RSH]))}
+    const swEst=median(swq)||80;T.sw=swEst;
     const aFor=(cut,dt)=>{const r=2*Math.PI*cut*dt;return r/(r+1)};
     let prev=null,prevT=null;
     for(let i=0;i<N;i++){
@@ -469,65 +497,68 @@ function runCore(frames,opts){
       if(prev)T.lm[i]=T.lm[i].map((j,k)=>{
         const pj=prev[k];
         if(j[2]<cfg.visFloor||pj[2]<cfg.visFloor)return j;
-        const vel=Math.hypot(j[0]-pj[0],j[1]-pj[1])/dt/swEst;      // shoulder-widths per second
-        const a=aFor(1.2+0.6*vel,dt);                              // fast joint => cutoff rises => less smoothing
-        return [pj[0]+a*(j[0]-pj[0]), pj[1]+a*(j[1]-pj[1]), j[2]];
+        const vel=Math.hypot(j[0]-pj[0],j[1]-pj[1])/dt/swEst;
+        const a=aFor(1.2+0.6*vel,dt);
+        return [pj[0]+a*(j[0]-pj[0]),pj[1]+a*(j[1]-pj[1]),j[2]];
       });
       prev=T.lm[i];prevT=T.t[i];
     }
   }
 
-  /* ---------- 4. scale + limb speeds ---------- */
+  /* ---------- 4. 3D limb speeds (true m/s, any camera angle) + teleport filter ---------- */
   for(const T of [A,B]){
-    const sw=[];
-    for(let i=0;i<N;i++){const l=J(T,i,LM.LSH),r=J(T,i,LM.RSH);if(l&&r)sw.push(dist(l,r))}
-    T.sw=sw.length?median(sw):null;
-    T.scale=T.sw?cfg.shoulderMeters/T.sw:null;
     T.spd={LWR:[],RWR:[],LANK:[],RANK:[]};
     for(const limb of Object.keys(T.spd)){
       const idx=LM[limb];
       for(let i=1;i<N;i++){
-        const a=J(T,i-1,idx),b=J(T,i,idx);
+        const a=J3(T,i-1,idx),b=J3(T,i,idx);
         const dt=(T.t[i]!=null&&T.t[i-1]!=null)?T.t[i]-T.t[i-1]:null;
-        T.spd[limb][i]=(a&&b&&dt&&dt<=cfg.maxGapS&&T.scale)?dist(a,b)*T.scale/dt:null;
+        let v=(a&&b&&dt&&dt<=cfg.maxGapS)?dist3(a,b)/dt:null;
+        if(v!=null&&v>cfg.maxHumanSpeed)v=null;    // teleport = tracking glitch, not physics
+        T.spd[limb][i]=v;
       }
     }
-    // head lateral movement (shoulder-widths per second) — defense metric
+    const al=[];
+    for(let i=0;i<N;i+=2){
+      const s=J3(T,i,LM.LSH),e=J3(T,i,LM.LEL),w=J3(T,i,LM.LWR);
+      if(s&&e&&w)al.push(dist3(s,e)+dist3(e,w));
+    }
+    T.armLen=median(al)||0.55;
     let hm=0,hn=0;
     for(let i=1;i<N;i++){
-      const a=J(T,i-1,LM.NOSE),b=J(T,i,LM.NOSE);
+      const a=J2(T,i-1,LM.NOSE),b=J2(T,i,LM.NOSE);
       const dt=(T.t[i]!=null&&T.t[i-1]!=null)?T.t[i]-T.t[i-1]:null;
       if(a&&b&&dt&&dt<=cfg.maxGapS&&T.sw){hm+=Math.abs(b[0]-a[0])/T.sw/dt;hn++}
     }
     T.hmi=hn?hm/hn:0;
   }
 
-  /* ---------- 5. adaptive strike detection ---------- */
-  const elbowAngle=(T,i,side)=>{
-    const s=J(T,i,side==='L'?LM.LSH:LM.RSH),e=J(T,i,side==='L'?LM.LEL:LM.REL),w=J(T,i,side==='L'?LM.LWR:LM.RWR);
+  /* ---------- 5. strike detection in 3D (angle-robust gates) ---------- */
+  const ang3=(T,i,side)=>{
+    const s=J3(T,i,side==='L'?LM.LSH:LM.RSH),e=J3(T,i,side==='L'?LM.LEL:LM.REL),w=J3(T,i,side==='L'?LM.LWR:LM.RWR);
     if(!s||!e||!w)return null;
-    const v1=[s[0]-e[0],s[1]-e[1]],v2=[w[0]-e[0],w[1]-e[1]];
-    const d=(v1[0]*v2[0]+v1[1]*v2[1])/((Math.hypot(...v1)*Math.hypot(...v2))||1);
+    const v1=[s[0]-e[0],s[1]-e[1],s[2]-e[2]],v2=[w[0]-e[0],w[1]-e[1],w[2]-e[2]];
+    const n1=Math.hypot(...v1),n2=Math.hypot(...v2);
+    const d=(v1[0]*v2[0]+v1[1]*v2[1]+v1[2]*v2[2])/((n1*n2)||1);
     return Math.acos(clamp(d,-1,1))*180/Math.PI;
   };
-  const armExt=(T,i,side)=>{
-    const s=J(T,i,side==='L'?LM.LSH:LM.RSH),e=J(T,i,side==='L'?LM.LEL:LM.REL),w=J(T,i,side==='L'?LM.LWR:LM.RWR);
-    if(!s||!e||!w)return null;
-    const full=dist(s,e)+dist(e,w);
-    return full>0?dist(s,w)/full:null;
+  const ext3=(T,i,side)=>{
+    const s=J3(T,i,side==='L'?LM.LSH:LM.RSH),w=J3(T,i,side==='L'?LM.LWR:LM.RWR);
+    return (s&&w&&T.armLen)?dist3(s,w)/T.armLen:null;
+  };
+  const neck3=(T,i)=>{
+    const l=J3(T,i,LM.LSH),r=J3(T,i,LM.RSH);
+    return (l&&r)?[(l[0]+r[0])/2,(l[1]+r[1])/2,(l[2]+r[2])/2]:null;
   };
   let events=[];
-  const candidates=[];                                   // every punch-like motion, incl. sub-threshold (for "missed strike" labeling)
-  const model=(opts.model&&opts.model.n>=8)?opts.model:null;   // learned classifier kicks in after 8 labels
+  const candidates=[];
+  const model=(opts.model&&opts.model.n>=8)?opts.model:null;
   const tracks={A,B};
   for(const key of ['A','B']){
-    const T=tracks[key];if(!T.scale)continue;
-    const opp=tracks[key==='A'?'B':'A'];
-    // adaptive threshold: half the fighter's own 98th-percentile hand speed, clamped, scaled by sensitivity
+    const T=tracks[key];
     const handAll=[...T.spd.LWR,...T.spd.RWR].filter(v=>v!=null);
     const punchThr=clamp((perc(handAll,98)??cfg.punchFloor)*0.5,cfg.punchFloor,cfg.punchCeil)/sens;
-    const kickThr=Math.max(cfg.kickMin/sens,punchThr*1.2);
-    const effPunchThr=model?punchThr*0.65:punchThr;      // trained model handles precision, so we can afford higher recall
+    const effPunchThr=model?punchThr*0.65:punchThr;
     for(const limb of ['LWR','RWR']){
       const side=limb[0],sp=T.spd[limb];let lastEv=-1e9;
       for(let i=3;i<sp.length-3;i++){
@@ -535,66 +566,64 @@ function runCore(frames,opts){
         if(v==null||v<Math.min(1.8,effPunchThr))continue;
         let peak=true;for(let k=i-3;k<=i+3;k++)if(k!==i&&sp[k]!=null&&sp[k]>v){peak=false;break}
         if(!peak||T.t[i]==null||T.t[i]-lastEv<cfg.refractoryMs/1000)continue;
-        let maxExt=0;for(let k=i;k<=Math.min(i+4,N-1);k++){const e=armExt(T,k,side);if(e)maxExt=Math.max(maxExt,e)}
-        if(maxExt!==0&&maxExt<cfg.extMin)continue;
-        const w0=J(T,Math.max(0,i-3),LM[limb]),w1=J(T,i,LM[limb]);
-        const dx=w1&&w0?w1[0]-w0[0]:0, dy=w1&&w0?w1[1]-w0[1]:0;
-        if(dy>0&&Math.abs(dy)>Math.abs(dx))continue; // mostly-downward motion = hand dropping, never a strike
-        let towardOpp=true;
-        if(w0&&w1&&opp.cx[i]!=null&&T.cx[i]!=null){
-          const oppDir=Math.sign(opp.cx[i]-T.cx[i]);
-          towardOpp=Math.sign(w1[0]-w0[0])===oppDir||Math.abs(w1[0]-w0[0])<Math.abs(w1[1]-w0[1]);
+        // radial extension away from own neck (works at ANY camera angle, unlike x-direction)
+        const nk0=neck3(T,Math.max(0,i-3)),w0=J3(T,Math.max(0,i-3),LM[limb]);
+        let rad=0,maxExt=0;
+        for(let k=i;k<=Math.min(i+4,N-1);k++){
+          const nk=neck3(T,k),wk=J3(T,k,LM[limb]);
+          if(nk&&wk&&nk0&&w0)rad=Math.max(rad,dist3(wk,nk)-dist3(w0,nk0));
+          const e=ext3(T,k,side);if(e)maxExt=Math.max(maxExt,e);
         }
-        if(!towardOpp)continue;
-        // wrist must genuinely reach toward the opponent, not hover at the guard (kills drop/recovery artifacts)
-        let reach=0;
-        for(let k=Math.max(0,i-1);k<=Math.min(i+4,N-1);k++){
-          const w=J(T,k,LM[limb]);
-          if(w&&T.cx[k]!=null&&opp.cx[k]!=null)reach=Math.max(reach,(w[0]-T.cx[k])*Math.sign(opp.cx[k]-T.cx[k]));
-        }
-        if(T.sw&&reach<T.sw*0.55)continue;
-        const ang=elbowAngle(T,Math.min(i+2,N-1),side);
-        const sJ=J(T,i,side==='L'?LM.LSH:LM.RSH);
-        const hRel=(sJ&&w1)?(sJ[1]-w1[1])/(T.sw||80):0;
-        const feat=mkFeat(v,maxExt,ang,dx,dy,reach,hRel,0,T.sw);
+        if(!(maxExt>=cfg.extMin||rad>=cfg.radialMin))continue;   // must extend or shoot outward
+        const w1=J3(T,i,LM[limb]);
+        const up=(w0&&w1)?-(w1[1]-w0[1]):0;                       // world y is down-positive
+        const horiz=(w0&&w1)?Math.hypot(w1[0]-w0[0],w1[2]-w0[2]):0;
+        if(up<-0.10&&-up>horiz)continue;                          // dominant downward = hand dropping, not a strike
+        const ang=ang3(T,Math.min(i+2,N-1),side);
+        const s2=J2(T,i,side==='L'?LM.LSH:LM.RSH),w2=J2(T,i,LM[limb]);
+        const hRel=(s2&&w2&&T.sw)?(s2[1]-w2[1])/T.sw:0;
+        const feat=mkFeat(v,maxExt,ang,horiz,up,rad,hRel,0);
         candidates.push({t:T.t[i],fighter:key,limb:side==='L'?'Left':'Right',speed:v,feat});
-        if(v<effPunchThr)continue;                       // below threshold: candidate only (labelable), not a strike
+        if(v<effPunchThr)continue;
         let type=null;
         if(model){
           const p=softmaxProbs(model.W,feat);
           const ci=p.indexOf(Math.max(...p));
-          if(ci===0)continue;                            // model veto: learned "not a strike"
-          if(ci!==4)type=STRIKE_CLASSES[ci];             // learned type ("Kick" on a hand falls back to heuristic)
+          if(ci===0)continue;
+          if(ci!==4)type=STRIKE_CLASSES[ci];
         }
         if(!type){
-          if(dy<0&&Math.abs(dy)>Math.abs(dx)*1.2)type='Uppercut';
-          else if(ang!=null&&ang>145)type='Straight';
+          if(up>0.06&&up>horiz*1.1)type='Uppercut';
+          else if(ang!=null&&ang>142)type='Straight';
           else type='Hook';
         }
         events.push({t:T.t[i],fighter:key,type,limb:side==='L'?'Left':'Right',speed:v,kind:'strike',feat});
         lastEv=T.t[i];
       }
     }
-    for(const limb of ['LANK','RANK']){
-      const side=limb[0],sp=T.spd[limb];let lastEv=-1e9;
-      for(let i=3;i<sp.length-3;i++){
-        const v=sp[i];
-        if(v==null||v<kickThr)continue;
-        let peak=true;for(let k=i-3;k<=i+3;k++)if(k!==i&&sp[k]!=null&&sp[k]>v){peak=false;break}
-        if(!peak||T.t[i]==null||T.t[i]-lastEv<cfg.refractoryMs/1000*1.5)continue;
-        let raised=false;
-        for(let k=Math.max(0,i-2);k<=Math.min(i+3,N-1);k++){
-          const a=J(T,k,LM[limb]),kn=J(T,k,side==='L'?LM.RKNE:LM.LKNE);
-          if(a&&kn&&a[1]<=kn[1]){raised=true;break}
+    if(mode==='kickboxing'){
+      const kickThr=Math.max(cfg.kickMin/sens,punchThr*1.15);
+      for(const limb of ['LANK','RANK']){
+        const side=limb[0],sp=T.spd[limb];let lastEv=-1e9;
+        for(let i=3;i<sp.length-3;i++){
+          const v=sp[i];
+          if(v==null||v<kickThr)continue;
+          let peak=true;for(let k=i-3;k<=i+3;k++)if(k!==i&&sp[k]!=null&&sp[k]>v){peak=false;break}
+          if(!peak||T.t[i]==null||T.t[i]-lastEv<cfg.refractoryMs/1000*1.5)continue;
+          let raised=false;
+          for(let k=Math.max(0,i-2);k<=Math.min(i+3,N-1);k++){
+            const a=J2(T,k,LM[limb]),kn=J2(T,k,side==='L'?LM.RKNE:LM.LKNE);
+            if(a&&kn&&a[1]<=kn[1]){raised=true;break}
+          }
+          if(!raised)continue;
+          const hip=J2(T,i,side==='L'?LM.LHIP:LM.RHIP),ank=J2(T,i,LM[limb]);
+          const hRelK=(hip&&ank&&T.sw)?(hip[1]-ank[1])/T.sw:0;
+          const featK=mkFeat(v,0,null,0.3,0.3,0.4,hRelK,1);
+          candidates.push({t:T.t[i],fighter:key,limb:side==='L'?'Left':'Right',speed:v,feat:featK});
+          if(model&&softmaxProbs(model.W,featK).reduce((mi,p,ci,a)=>p>a[mi]?ci:mi,0)===0)continue;
+          events.push({t:T.t[i],fighter:key,type:'Kick',limb:side==='L'?'Left':'Right',speed:v,kind:'strike',feat:featK});
+          lastEv=T.t[i];
         }
-        if(!raised)continue;
-        const hip=J(T,i,side==='L'?LM.LHIP:LM.RHIP),ank=J(T,i,LM[limb]);
-        const hRelK=(hip&&ank)?(hip[1]-ank[1])/(T.sw||80):0;
-        const featK=mkFeat(v,0,null,0,0,T.sw||80,hRelK,1,T.sw);
-        candidates.push({t:T.t[i],fighter:key,limb:side==='L'?'Left':'Right',speed:v,feat:featK});
-        if(model&&softmaxProbs(model.W,featK).reduce((mi,p,ci,a)=>p>a[mi]?ci:mi,0)===0)continue;
-        events.push({t:T.t[i],fighter:key,type:'Kick',limb:side==='L'?'Left':'Right',speed:v,kind:'strike',feat:featK});
-        lastEv=T.t[i];
       }
     }
   }
@@ -612,14 +641,14 @@ function runCore(frames,opts){
     flush();
   }
 
-  /* ---------- 7. guard state + drops ---------- */
+  /* ---------- 7. guard state + drops (2D, angle-tolerant) ---------- */
   const guardState=(T,i)=>{
-    const nose=J(T,i,LM.NOSE),lsh=J(T,i,LM.LSH),rsh=J(T,i,LM.RSH);
+    const nose=J2(T,i,LM.NOSE),lsh=J2(T,i,LM.LSH),rsh=J2(T,i,LM.RSH);
     if(!nose||(!lsh&&!rsh))return null;
     const shY=lsh&&rsh?(lsh[1]+rsh[1])/2:(lsh||rsh)[1];
-    const chin=nose[1]+(shY-nose[1])*0.55, tol=(shY-nose[1])*0.35;
+    const chin=nose[1]+(shY-nose[1])*0.55,tol=(shY-nose[1])*0.35;
     let n=0;
-    for(const idx of [LM.LWR,LM.RWR]){const w=J(T,i,idx);if(w&&w[1]<=chin+tol)n++}
+    for(const idx of [LM.LWR,LM.RWR]){const w=J2(T,i,idx);if(w&&w[1]<=chin+tol)n++}
     return n;
   };
   for(const key of ['A','B']){
@@ -677,7 +706,6 @@ function runCore(frames,opts){
     S.longestCombo=strikes.reduce((m,e)=>Math.max(m,e.comboLen||1),0);
     S.comboRatio=S.total?strikes.filter(e=>e.combo).length/S.total:0;
     S.hmi=T.hmi;
-    // per-round
     S.perRound=rounds.map(r=>{
       const rs=strikes.filter(e=>e.t>=r.start&&e.t<r.end);
       const rg=[];for(let i=0;i<N;i++)if(T.t[i]!=null&&T.t[i]>=r.start&&T.t[i]<r.end&&T.guard[i]!==null)rg.push(T.guard[i]);
@@ -686,7 +714,6 @@ function runCore(frames,opts){
         avgSpeed:rspds.length?rspds.reduce((a,b)=>a+b)/rspds.length:0,
         guardPct:rg.length?rg.filter(x=>x>=1).length/rg.length*100:0};
     });
-    // fatigue: first vs last round work rate (or thirds if single round)
     if(rounds.length>=2){
       const f=S.perRound[0].spm,l=S.perRound[S.perRound.length-1].spm;
       S.fatiguePct=f>0?(f-l)/f*100:0;
@@ -713,47 +740,56 @@ function runCore(frames,opts){
     };
     const issues=[];
     const dropEvs=events.filter(e=>e.fighter===key&&e.kind==='guard').sort((a,b)=>b.speed-a.speed);
-    if(S.drops>0)issues.push({sev:S.drops>=4?3:2,title:`Guard drops ${S.drops}× (worst: ${dropEvs[0].speed.toFixed(1)}s with no hands home)`,
+    if(S.drops>0)issues.push({sev:S.drops>=4?3:2,title:`Guard drops ${S.drops}x (worst: ${dropEvs[0].speed.toFixed(1)}s with no hands home)`,
       detail:`Hands fall below the chin line outside of punching. That is where counters land.`,
-      drill:`Drill: 3×2min shadowbox where EVERY combination ends with both hands snapped back to the cheekbones before you move. Film it and re-run this app.`,
+      drill:`Drill: 3x2min shadowbox where EVERY combination ends with both hands snapped back to the cheekbones before you move.`,
       ts:dropEvs.slice(0,3).map(e=>e.t)});
     const domType=Object.entries(S.byType).sort((a,b)=>b[1]-a[1])[0];
     if(domType&&S.total>=6&&domType[1]/S.total>0.65)issues.push({sev:2,title:`Predictable: ${Math.round(domType[1]/S.total*100)}% of strikes are ${domType[0].toLowerCase()}s`,
       detail:`A sparring partner will time this pattern inside one round.`,
-      drill:`Drill: rounds where every straight must be followed by a hook or level-change. Force the variety until it stops feeling forced.`,ts:[]});
+      drill:`Drill: rounds where every straight must be followed by a hook or level-change.`,ts:[]});
     const lb=S.byLimb;
     if(S.total>=6&&(lb.Left<lb.Right*0.45||lb.Right<lb.Left*0.45)){
       const weak=lb.Left<lb.Right?'left':'right';
       issues.push({sev:2,title:`Hand imbalance: ${lb.Left}L / ${lb.Right}R`,
-        detail:`Your ${weak} hand barely works. One-sided output makes your rhythm easy to read and wastes half your offense.`,
-        drill:`Drill: ${weak}-hand-first rounds — every exchange must start with the ${weak}. Double it up (double jab or double hook).`,ts:[]});
+        detail:`Your ${weak} hand barely works. One-sided output makes your rhythm easy to read.`,
+        drill:`Drill: ${weak}-hand-first rounds — every exchange must start with the ${weak}.`,ts:[]});
     }
     if(S.fatiguePct>30&&S.total>=8)issues.push({sev:2,title:`Output drops ${Math.round(S.fatiguePct)}% by the end`,
       detail:`Strong start, fading finish. That final-round fade is conditioning, not skill.`,
-      drill:`Drill: finish every bag session with a 60-second all-out burnout round. Track this number weekly in the Progress panel.`,ts:[]});
+      drill:`Drill: finish every bag session with a 60-second all-out burnout round. Track this weekly in Progress.`,ts:[]});
     if(S.total>=8&&S.comboRatio<0.3)issues.push({sev:1,title:`${Math.round((1-S.comboRatio)*100)}% single shots, few combinations`,
       detail:`Single strikes are easy to read and block. Longest combo detected: ${S.longestCombo||1}.`,
-      drill:`Drill: no single strikes allowed in shadowbox — minimum 2-punch chains (1-2, 1-2-3, 2-3-2).`,ts:[]});
+      drill:`Drill: no single strikes allowed in shadowbox — minimum 2-punch chains.`,ts:[]});
     if(S.hmi<0.18&&S.total>=5)issues.push({sev:1,title:`Head stays on the centerline (movement index ${S.hmi.toFixed(2)})`,
       detail:`Your head barely moves off-line between exchanges — a stationary target.`,
-      drill:`Drill: slip rope or towel line, 3×2min. Slip after every combination you throw.`,ts:[]});
+      drill:`Drill: slip rope or towel line, 3x2min. Slip after every combination you throw.`,ts:[]});
     if(S.total>=5&&S.avgSpeed<3)issues.push({sev:1,title:`Low snap: avg hand speed ${S.avgSpeed.toFixed(1)} m/s`,
-      detail:`Pushing punches instead of snapping them. Speed comes from relaxation and hip rotation, not arm effort.`,
-      drill:`Drill: 3×1min speed rounds at 50% power, total relaxation, focus on the return being as fast as the shot.`,ts:[]});
+      detail:`Pushing punches instead of snapping them. Speed comes from relaxation and hip rotation.`,
+      drill:`Drill: 3x1min speed rounds at 50% power, total relaxation, return as fast as the shot.`,ts:[]});
     if(!issues.length)issues.push({sev:1,title:'No major flaws flagged in this session',
-      detail:'Metrics are balanced. Raise the challenge: harder partner, longer rounds, or tighten the sensitivity slider.',drill:'',ts:[]});
+      detail:'Metrics are balanced. Raise the challenge: harder partner, longer rounds, or tighter sensitivity.',drill:'',ts:[]});
     issues.sort((a,b)=>b.sev-a.sev);
     coaching[key]={grades,issues};
   }
 
-  /* ---------- quality ---------- */
+  /* ---------- quality + identity confidence ---------- */
   const both=frames.filter(f=>f.poses.length===2).length;
-  const allVis=[];
-  frames.forEach(f=>f.poses.forEach(p=>{
-    const core=[LM.NOSE,LM.LSH,LM.RSH,LM.LWR,LM.RWR].map(i=>p[i][2]);
-    allVis.push(core.reduce((a,b)=>a+b)/core.length);
-  }));
-  const quality={frames:N,bothPct:N?both/N*100:0,avgVis:allVis.length?allVis.reduce((a,b)=>a+b)/allVis.length*100:0};
+  const allVis=[],seps=[];
+  frames.forEach(f=>{
+    f.poses.forEach(po=>{
+      const core=[LM.NOSE,LM.LSH,LM.RSH,LM.LWR,LM.RWR].map(i=>po.p2[i][2]);
+      allVis.push(core.reduce((a,b)=>a+b)/core.length);
+    });
+    if(f.poses.length===2&&f.poses[0].col&&f.poses[1].col){
+      const d=colDist(f.poses[0].col,f.poses[1].col);
+      if(d!=null)seps.push(d);
+    }
+  });
+  const sepMed=median(seps);
+  const quality={frames:N,bothPct:N?both/N*100:0,
+    avgVis:allVis.length?allVis.reduce((a,b)=>a+b)/allVis.length*100:0,
+    idPct:sepMed!=null?clamp(Math.round(sepMed*250),5,99):null};
 
   return {tracks,events,candidates,rounds,summary,coaching,quality};
 }
@@ -767,12 +803,12 @@ const fmt=t=>`${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}.${
 const isMobile=Math.min(innerWidth,innerHeight)<700||/Mobi|Android|iPhone|iPad/.test(navigator.userAgent);
 
 let landmarker=null,video=el('video'),overlay=el('overlay'),octx=overlay.getContext('2d');
-let state={frames:[],core:null,scanFps:30,names:{A:'Fighter A',B:'Fighter B'},model:'',mlModel:null,corrections:[]};
+let state={frames:[],core:null,scanFps:30,names:{A:'Fighter A',B:'Fighter B'},model:'',mlModel:null,corrections:[],swaps:[]};
 let cancelFlag=false,charts={},busy=false;
 
 /* ================= PERSONAL AI (trained on your corrections) ================= */
-try{state.corrections=JSON.parse(localStorage.getItem('sparTrain_v1')||'[]')}catch(e){state.corrections=[]}
-try{state.mlModel=JSON.parse(localStorage.getItem('sparModel_v1')||'null')}catch(e){state.mlModel=null}
+try{state.corrections=JSON.parse(localStorage.getItem('sparTrain_v2')||'[]')}catch(e){state.corrections=[]}
+try{state.mlModel=JSON.parse(localStorage.getItem('sparModel_v2')||'null')}catch(e){state.mlModel=null}
 function updateAiBadge(){
   const m=state.mlModel;
   el('aiBadge').textContent=(m&&m.n>=8)
@@ -781,9 +817,9 @@ function updateAiBadge(){
 }
 function addSample(f,label){
   state.corrections.push({f,label});
-  try{localStorage.setItem('sparTrain_v1',JSON.stringify(state.corrections))}catch(e){}
+  try{localStorage.setItem('sparTrain_v2',JSON.stringify(state.corrections))}catch(e){}
   state.mlModel=trainSoftmax(state.corrections);
-  try{localStorage.setItem('sparModel_v1',JSON.stringify(state.mlModel))}catch(e){}
+  try{localStorage.setItem('sparModel_v2',JSON.stringify(state.mlModel))}catch(e){}
   updateAiBadge();rescore();
 }
 function correctEvent(e,act){
@@ -866,6 +902,9 @@ async function runAnalysis(){
   video.pause();
   el('progressWrap').style.display='block';el('analyzeBtn').disabled=true;
   const dur=video.duration,step=1/state.scanFps,t0=performance.now();
+  const sampCan=document.createElement('canvas');
+  sampCan.width=192;sampCan.height=Math.max(2,Math.round(192*video.videoHeight/video.videoWidth));
+  const sctx=sampCan.getContext('2d',{willReadFrequently:true});
   let ts=0;
   for(let t=0;t<dur;t+=step){
     if(cancelFlag)break;
@@ -873,7 +912,28 @@ async function runAnalysis(){
     ts+=step*1000+0.01;
     let res;
     try{res=landmarker.detectForVideo(video,ts)}catch(e){continue}
-    const poses=(res.landmarks||[]).map(p=>p.map(l=>[l.x*overlay.width,l.y*overlay.height,l.visibility??1]));
+    let img=null;
+    try{sctx.drawImage(video,0,0,sampCan.width,sampCan.height);img=sctx.getImageData(0,0,sampCan.width,sampCan.height).data}catch(e){}
+    const poses=(res.landmarks||[]).map((p,pi)=>{
+      const p2=p.map(l=>[l.x*overlay.width,l.y*overlay.height,l.visibility??1]);
+      const wl=res.worldLandmarks?.[pi];
+      const w=wl?wl.map((l,li)=>[l.x,l.y,l.z,p[li].visibility??1]):null;
+      let col=null;
+      if(img){ // sample 9 torso pixels (shoulders->hips quad) for identity re-ID
+        const sx=(p[11].x+p[12].x)/2,sy=(p[11].y+p[12].y)/2,hx=(p[23].x+p[24].x)/2,hy=(p[23].y+p[24].y)/2;
+        let r=0,g=0,b=0,n=0;
+        for(const f of [0.25,0.4,0.55,0.7]){
+          for(const off of [-0.06,0,0.06]){
+            const px=Math.round((sx+(hx-sx)*f+off)*sampCan.width),py=Math.round((sy+(hy-sy)*f)*sampCan.height);
+            if(px>=0&&px<sampCan.width&&py>=0&&py<sampCan.height){
+              const o=(py*sampCan.width+px)*4;r+=img[o];g+=img[o+1];b+=img[o+2];n++;
+            }
+          }
+        }
+        if(n)col=[r/n/255,g/n/255,b/n/255];
+      }
+      return {p2,w,col};
+    });
     state.frames.push({t,poses});
     if(state.frames.length%10===0){
       const pctDone=t/dur,elapsed=(performance.now()-t0)/1000,eta=pctDone>0?elapsed/pctDone-elapsed:0;
@@ -890,9 +950,16 @@ async function runAnalysis(){
 function rescore(){ // fast: reruns the pure core on cached frames (used by sensitivity slider)
   if(!state.frames.length)return;
   const sens=parseInt(el('sensSlider').value)/100;
-  state.core=runCore(state.frames,{scanFps:state.scanFps,duration:video.duration,sens,model:state.mlModel});
+  state.core=runCore(state.frames,{scanFps:state.scanFps,duration:video.duration,sens,model:state.mlModel,mode:el('sportSel').value,swaps:state.swaps});
   renderAll();
 }
+el('sportSel').onchange=()=>rescore();
+el('swapBtn').onclick=()=>{
+  state.swaps.push(video.currentTime);
+  el('clearSwapsBtn').style.display='';el('clearSwapsBtn').textContent=`Swaps: ${state.swaps.length} ✕`;
+  rescore();
+};
+el('clearSwapsBtn').onclick=()=>{state.swaps=[];el('clearSwapsBtn').style.display='none';rescore()};
 el('sensSlider').oninput=()=>{
   el('sensBadge').textContent=`Sensitivity ${el('sensSlider').value}%`;
   clearTimeout(el('sensSlider')._deb);
@@ -911,7 +978,7 @@ for(const key of ['A','B']){
 function renderAll(){
   if(!state.core){renderStats();return}
   renderStats();renderLog();renderQuality();renderCoach();renderRounds();renderCharts();drawTimeline();
-  ['csvBtn','jsonBtn','reportBtn','reelBtn','saveSessBtn','missBtn'].forEach(id=>el(id).disabled=false);
+  ['csvBtn','jsonBtn','reportBtn','reelBtn','saveSessBtn','missBtn','swapBtn'].forEach(id=>el(id).disabled=false);
 }
 el('missBtn').onclick=()=>{
   if(!state.core)return;
@@ -929,7 +996,7 @@ el('resetAiBtn').onclick=()=>{
   if(!confirm('Erase ALL AI training labels and the learned model?'))return;
   if(!confirm('Second confirmation: this permanently deletes your corrections and cannot be undone. Continue?'))return;
   state.corrections=[];state.mlModel=null;
-  localStorage.removeItem('sparTrain_v1');localStorage.removeItem('sparModel_v1');
+  localStorage.removeItem('sparTrain_v2');localStorage.removeItem('sparModel_v2');
   updateAiBadge();rescore();
 };
 updateAiBadge();
@@ -977,7 +1044,8 @@ function renderQuality(){
     <span class="pill">Confidence: <b style="color:${grade[1]}">${grade[0]}</b></span>
     <span class="pill">Landmark visibility <b>${q.avgVis.toFixed(0)}%</b></span>
     <span class="pill">Both fighters tracked <b>${q.bothPct.toFixed(0)}%</b></span>
-    <span class="pill">${q.frames} frames @ ${state.scanFps}fps · ${state.model}</span>`;
+    <span class="pill">${q.frames} frames @ ${state.scanFps}fps · ${state.model}</span>
+    ${q.idPct!=null?`<span class="pill">Identity lock <b style="color:${q.idPct>60?'var(--green)':q.idPct>30?'var(--amber)':'var(--red)'}">${q.idPct}%</b>${q.idPct<=30?' — similar outfits, use 🔄 Swap if fighters flip':''}</span>`:''}`;
 }
 function renderCoach(){
   const c=state.core.coaching;
@@ -1073,6 +1141,8 @@ function drawTimeline(){
         tctx.fillRect(x-2,y,4,h/2-16)}
     }
   }
+  tctx.fillStyle='#22d3ee';
+  for(const s of state.swaps){const x=s/video.duration*w;tctx.fillRect(x-1.5,0,3,h)}
   const px=video.currentTime/video.duration*w;
   tctx.fillStyle='#e6eaf2';tctx.fillRect(px-1,0,2,h);
 }
